@@ -1,4 +1,6 @@
-# Qwen3.8-27B on one RTX 3090, containerized. See docs/docker.md.
+# Qwen3.8-27B, containerized. See docs/docker.md.
+# Default: 2x RTX 3060 12 GB (TP=2; the launch scripts default TP=2). For a single
+# 24 GB card set TP=1 in .env and NVIDIA_GPU_COUNT=1.
 #
 #   docker compose --profile single up -d     # low latency: MTP speculative decoding
 #   docker compose --profile batch  up -d     # throughput
@@ -6,7 +8,7 @@
 #   docker compose run --rm single verify     # verify.sh inside the container
 #
 # Knobs go in a .env file next to this file (never committed): VLLM_API_KEY=...,
-# and any of the start-script variables (CTX, KV, MAX_LEN, MAX_SEQS, GPU_UTIL,
+# and any of the start-script variables (TP, CTX, KV, MAX_LEN, MAX_SEQS, GPU_UTIL,
 # SPEC_ATTN, DRAFT_TOKENS, EXTRA_ARGS, ...) — .env is passed straight into the
 # container. Fastest single-user decode, if the card is yours alone (README,
 # "If you are the only user"; the drafter it needs is already downloaded by
@@ -15,7 +17,7 @@
 #   printf 'SPEC=dflash2\nDFLASH_TOKENS=15\nPREFIX_CACHE=1\n' >> .env
 # PORT and MODELS_DIR are read here: models live in ./models by default
 # (the same layout as the venv install, so both can share one download).
-# One GPU: run either "single" or "batch", not both.
+# NVIDIA_GPU_COUNT picks how many GPUs the container sees (2 for TP=2).
 
 x-qwen: &qwen
   image: qwen38-27b-3090:latest
@@ -42,7 +44,7 @@ x-serve: &serve
       reservations:
         devices:
           - driver: nvidia
-            count: 1
+            count: ${NVIDIA_GPU_COUNT:-2}
             capabilities: [gpu]
   restart: unless-stopped
   stop_grace_period: 30s

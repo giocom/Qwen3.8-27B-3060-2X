@@ -86,6 +86,30 @@ approximating it, and GSM8K reads 96.0-96.5% across the three columns. What
 the whole reason it is opt-in, and why the default stays where it is for anyone
 serving more than a few people. Every other knob: [single-user/](single-user/).
 
+## 2x RTX 3060 12 GB
+
+Both launch scripts and the Docker image default to `TP=2`
+(`--tensor-parallel-size 2`) for two 12 GB cards. The 3060 is sm86 — the same
+compute capability as the 3090 — so every kernel, patch and requantization
+script applies unchanged; the model is just split across the cards:
+
+- the W4A16 weights (~19.5 GB) land at ~9.75 GB per card, leaving ~1.5 GB per
+  GPU for the KV/state pool, so context defaults drop to 32k (batch and
+  single-user) and batch `MAX_SEQS` to 16; raise `MAX_LEN`/`MAX_SEQS`/`GPU_UTIL`
+  in `.env` only if startup memory permits
+- the absolute-memory knobs scale with TP: the DFlash2 pool (`KV_MEM`) and CUDA
+  graph budgets (`VLLM_V2_CUDAGRAPH_MEM_MIB`) are divided by TP, and the batch
+  CUDA-graph capture size follows `MAX_SEQS`
+- the container exposes both cards (`NVIDIA_GPU_COUNT=2`); for a single 24 GB
+  card set `TP=1` in `.env` and `NVIDIA_GPU_COUNT=1` to get the original 3090
+  defaults
+
+Expect roughly 2-4x below the 3090 numbers in the tables above: each 3060 runs
+360 GB/s and 28 SMs (vs 936 GB/s and 82), and every decode step pays a PCIe
+all-reduce. Batch mode stays the right choice past a handful of concurrent
+users; the single-user MTP numbers hold up relatively better (decode is
+bandwidth-bound, and TP splits the bandwidth across two cards).
+
 ## Benchmarks
 
 Full tables per mode in [batch/README.md](batch/README.md) and
