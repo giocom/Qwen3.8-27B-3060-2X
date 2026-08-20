@@ -1,6 +1,12 @@
 #!/bin/bash
-# Qwen3.8-27B on a single RTX 3090 — BATCH / THROUGHPUT mode.
-# Measured: ~1,000 tok/s aggregate @ 64 concurrent (128 in / 512 out), 150k context.
+# Qwen3.8-27B — BATCH / THROUGHPUT mode.
+# Default target: 2x RTX 3060 12 GB (TP=2). The 3060 is sm86 like the 3090, so
+# every kernel and patch applies unchanged; the W4A16 weights (~19.5 GB) split to
+# ~9.75 GB per card, leaving ~1.5 GB per GPU for the KV/state pool. Set TP=1 for
+# a single 24 GB card (the original 3090 defaults).
+# Measured on a 3090: ~1,000 tok/s aggregate @ 64 concurrent (128 in / 512 out),
+# 150k context. Expect roughly 2-4x less on 2x3060 (360 GB/s and 28 SMs per card
+# vs 936 GB/s and 82, plus PCIe TP sync per step).
 #
 # Hard-won settings, don't change casually:
 #  - --mamba-ssm-cache-dtype float16: the Gated DeltaNet recurrent state is
@@ -28,7 +34,16 @@ cd "$REPO"
 
 MODEL=${MODEL:-$REPO/models/Qwen3.8-27B-W4A16-AutoRound}
 PORT=${PORT:-18020}
-MAX_SEQS=${MAX_SEQS:-64}
+# TP: tensor-parallel-size. 2 (default) = 2x RTX 3060 12 GB; 1 = single 24 GB card.
+TP=${TP:-2}
+if [ "$TP" = "1" ]; then
+  MAX_SEQS=${MAX_SEQS:-64}
+else
+  # 2x12GB: the fp16 GDN state + KV pool per GPU is ~half of a 24 GB card's, so 64
+  # resident requests don't fit. vLLM caps max_num_seqs from the pool anyway; this
+  # just sets the ceiling (and the CUDA-graph capture size in the exec line below).
+  MAX_SEQS=${MAX_SEQS:-16}
+fi
 API_SERVERS=${API_SERVERS:-1}
 # KV=fp8 (default): FlashInfer fp8 KV cache, 150k context, fastest.
 # KV=kvarn: the KVarN 4-bit-key / 2-bit-value cache (kvarn/ in this repo,
@@ -40,19 +55,23 @@ API_SERVERS=${API_SERVERS:-1}
 # 2.3x slower prefill at 100k than fp8 (docs/long-context.md).
 KV=${KV:-fp8}
 if [ "$KV" = "int4pth" ]; then
-  MAX_LEN=${MAX_LEN:-262144}
+  MAX_LEN=${MAX_LEN:-$([ "$TP" = "1" ] && echo 262144 || echo 32768)}
   GPU_UTIL=${GPU_UTIL:-0.93}
   KV_ARGS="--kv-cache-dtype int4_per_token_head --attention-backend TRITON_ATTN"
 elif [ "$KV" = "kvarn" ]; then
-  MAX_LEN=${MAX_LEN:-262144}
+  MAX_LEN=${MAX_LEN:-$([ "$TP" = "1" ] && echo 262144 || echo 32768)}
   GPU_UTIL=${GPU_UTIL:-0.93}
   KV_ARGS="--kv-cache-dtype kvarn_k4v2_g128 --block-size 128"
   # fp16 staging pool for the tiles still being written: share of free memory
   # after weights; 0.25 keeps all 64 slots, smaller values cap max-num-seqs
   export KVARN_POOL_MEM_FRAC=${KVARN_POOL_MEM_FRAC:-0.25}
 else
-  MAX_LEN=${MAX_LEN:-150000}
-  GPU_UTIL=${GPU_UTIL:-0.972}
+  # 32k on 12 GB cards: the per-GPU pool is roughly half a 24 GB card's at the
+  # same utilization, and a 150k request could not stay resident. Overridable.
+  MAX_LEN=${MAX_LEN:-$([ "$TP" = "1" ] && echo 150000 || echo 32768)}
+  # 0.972 is the sweet spot on a 24 GB card; 12 GB cards keep a little more
+  # headroom for the DeltaNet prefill workspace and CUDA graphs.
+  GPU_UTIL=${GPU_UTIL:-$([ "$TP" = "1" ] && echo 0.972 || echo 0.95)}
   KV_ARGS="--kv-cache-dtype fp8"
 fi
 # int8 activations: "int8" (default) or empty for W4A16; layers: regex on the
@@ -88,6 +107,7 @@ fi
 exec venv/bin/vllm serve "$MODEL" \
   --served-model-name qwen3.8-27b \
   --host 0.0.0.0 --port $PORT \
+  --tensor-parallel-size $TP \
   --gpu-memory-utilization $GPU_UTIL \
   --max-model-len $MAX_LEN \
   --max-num-seqs $MAX_SEQS \
@@ -97,6 +117,6 @@ exec venv/bin/vllm serve "$MODEL" \
   --mamba-ssm-cache-dtype float16 \
   --async-scheduling \
   --max-num-batched-tokens 2048 \
-  --compilation-config "{\"max_cudagraph_capture_size\":64,\"custom_ops\":[\"+rms_norm\",\"+silu_and_mul\"]}" \
+  --compilation-config "{\"max_cudagraph_capture_size\":$MAX_SEQS,\"custom_ops\":[\"+rms_norm\",\"+silu_and_mul\"]}" \
   --reasoning-parser qwen3 \
   ${EXTRA_ARGS}

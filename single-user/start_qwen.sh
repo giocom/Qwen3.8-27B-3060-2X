@@ -1,5 +1,9 @@
 #!/bin/bash
-# Qwen3.8-27B on a single RTX 3090 — SINGLE USER / LOW LATENCY mode.
+# Qwen3.8-27B — SINGLE USER / LOW LATENCY mode.
+# Default target: 2x RTX 3060 12 GB (TP=2, sm86 like the 3090 — same kernels).
+# Set TP=1 for a single 24 GB card. Measured on a 3090: ~114 tok/s at default
+# sampling, ~124 greedy; on 2x3060 expect ~2-3x less (half the bandwidth per
+# card, PCIe TP sync).
 #
 # Same base config as batch mode, plus MTP speculative decoding: the checkpoint
 # keeps Qwen's multi-token-prediction head, so the model drafts 3-4 tokens ahead
@@ -45,6 +49,8 @@ if [ -z "$MODEL" ] && [ -d "$REPO/models/Qwen3.8-27B-W4A16-AutoRound-fast" ]; th
 fi
 MODEL=${MODEL:-$REPO/models/Qwen3.8-27B-W4A16-AutoRound}
 PORT=${PORT:-18020}
+# TP: tensor-parallel-size. 2 (default) = 2x RTX 3060 12 GB; 1 = single 24 GB card.
+TP=${TP:-2}
 MAX_SEQS=${MAX_SEQS:-}
 # 0.93 here, NOT batch mode's 0.972: the DeltaNet workspace in the MTP decode
 # path allocates beyond the startup memory profile (docs/gotchas.md, gotcha 4).
@@ -64,18 +70,20 @@ CTX=${CTX:-fast}
 SPEC=${SPEC:-mtp}
 # SPEC_ATTN=1: split-KV Triton attention for the multi-query verify step
 # (patches/spec-decode-attn.patch); bf16 KV only, so CTX=fast only.
+# On 2x12GB the pool is ~half of a 24 GB card's at the same GPU_UTIL, so the
+# context defaults drop to 32k (64k/150k/200k on a 24 GB card); overridable.
 if [ "$CTX" = "fast" ]; then
-  MAX_LEN=${MAX_LEN:-65536}
+  MAX_LEN=${MAX_LEN:-$([ "$TP" = "1" ] && echo 65536 || echo 32768)}
   DRAFT_TOKENS=${DRAFT_TOKENS:-4}
   ATTN_ARGS="--attention-backend FLASH_ATTN --kv-cache-dtype bfloat16"
   export VLLM_SPEC_DECODE_ATTN=${SPEC_ATTN:-1}
 elif [ "$CTX" = "huge" ]; then
-  MAX_LEN=${MAX_LEN:-200000}
+  MAX_LEN=${MAX_LEN:-$([ "$TP" = "1" ] && echo 200000 || echo 32768)}
   DRAFT_TOKENS=${DRAFT_TOKENS:-3}
   ATTN_ARGS="--kv-cache-dtype kvarn_k4v2_g128 --block-size 128"
   export KVARN_POOL_MEM_FRAC=${KVARN_POOL_MEM_FRAC:-0.15}
 else
-  MAX_LEN=${MAX_LEN:-150000}
+  MAX_LEN=${MAX_LEN:-$([ "$TP" = "1" ] && echo 150000 || echo 32768)}
   DRAFT_TOKENS=${DRAFT_TOKENS:-3}
   ATTN_ARGS="--kv-cache-dtype fp8"
 fi
@@ -137,18 +145,20 @@ if [ "$SPEC" = "dflash2" ]; then
     # graphs are what the long block costs, and this is where they still fit next to the
     # 5.2 GiB pool (57,669 tokens). DFLASH_TOKENS=7 gets 8 slots and 64k back.
     MAX_SEQS=${MAX_SEQS:-4}
-    MAX_LEN=${DFLASH_MAX_LEN:-57344}
-    KV_MEM=${KV_MEM-5583457484}
+    MAX_LEN=${DFLASH_MAX_LEN:-$([ "$TP" = "1" ] && echo 57344 || echo 32768)}
+    # TP-scaled: kv-cache-memory is PER-GPU in vLLM, and a 12 GB card's headroom
+    # after weights is half of a 24 GB card's, so halve the pool and graph budget.
+    KV_MEM=${KV_MEM:-$((5583457484 / TP))}
     # Decode graphs are captured for both block lengths (the drafter's and the full verify
     # block), or the short step -- the common one -- runs piecewise and costs 8%. That is
-    # 1.8 GiB of graphs instead of 1.45.
-    export VLLM_V2_CUDAGRAPH_MEM_MIB=${VLLM_V2_CUDAGRAPH_MEM_MIB:-1900}
+    # 1.8 GiB of graphs instead of 1.45 (per rank with TP).
+    export VLLM_V2_CUDAGRAPH_MEM_MIB=${VLLM_V2_CUDAGRAPH_MEM_MIB:-$((1900 / TP))}
   else
-    MAX_LEN=${DFLASH_MAX_LEN:-65536}
-    KV_MEM=${KV_MEM-5583457484}
+    MAX_LEN=${DFLASH_MAX_LEN:-$([ "$TP" = "1" ] && echo 65536 || echo 32768)}
+    KV_MEM=${KV_MEM:-$((5583457484 / TP))}
     # If you tune GPU_UTIL instead, make the V2 runner count its CUDA graphs (~1.2-1.3 GiB
     # at these capture sizes) as well:
-    export VLLM_V2_CUDAGRAPH_MEM_MIB=${VLLM_V2_CUDAGRAPH_MEM_MIB:-1400}
+    export VLLM_V2_CUDAGRAPH_MEM_MIB=${VLLM_V2_CUDAGRAPH_MEM_MIB:-$((1400 / TP))}
   fi
   MAX_SEQS=${MAX_SEQS:-8}
   # The V2 model runner captures decode graphs in multiples of k+1 tokens: cover MAX_SEQS requests.
@@ -188,6 +198,7 @@ fi
 exec venv/bin/vllm serve "$MODEL" \
   --served-model-name qwen3.8-27b \
   --host 0.0.0.0 --port $PORT \
+  --tensor-parallel-size $TP \
   --gpu-memory-utilization $GPU_UTIL \
   --max-model-len $MAX_LEN \
   --max-num-seqs $MAX_SEQS \
