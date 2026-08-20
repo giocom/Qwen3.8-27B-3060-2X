@@ -1,5 +1,7 @@
 # Qwen3.8-27B on one RTX 3090
 
+> **한국어 가이드 (2x RTX 3060 12GB 설정·시작 방법):** [README-ko.md](README-ko.md)
+
 Serving setup for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) on a
 single 24 GB consumer GPU with vLLM. 150k token context, OpenAI-compatible
 API with key auth, and two ready-made configs depending on what you're doing:
